@@ -7,6 +7,8 @@
 import re
 from collections import Counter
 from datetime import datetime, timedelta
+from heapq import merge
+from itertools import islice
 from typing import Dict, List, Optional, Tuple
 
 from .cache_service import get_cache
@@ -17,6 +19,22 @@ from ..utils.errors import DataNotFoundError
 class DataService:
     """数据访问服务类"""
 
+    # 中文停用词列表（用于 auto_extract 模式）
+    STOPWORDS = {
+        '的', '了', '在', '是', '我', '有', '和', '就', '不', '人', '都', '一',
+        '一个', '上', '也', '很', '到', '说', '要', '去', '你', '会', '着', '没有',
+        '看', '好', '自己', '这', '那', '来', '被', '与', '为', '对', '将', '从',
+        '以', '及', '等', '但', '或', '而', '于', '中', '由', '可', '可以', '已',
+        '已经', '还', '更', '最', '再', '因为', '所以', '如果', '虽然', '然而',
+        '什么', '怎么', '如何', '哪', '哪些', '多少', '几', '这个', '那个',
+        '他', '她', '它', '他们', '她们', '我们', '你们', '大家', '自己',
+        '这样', '那样', '怎样', '这么', '那么', '多么', '非常', '特别',
+        '应该', '可能', '能够', '需要', '必须', '一定', '肯定', '确实',
+        '正在', '已经', '曾经', '将要', '即将', '刚刚', '马上', '立刻',
+        '回应', '发布', '表示', '称', '曝', '官方', '最新', '重磅', '突发',
+        '热搜', '刷屏', '引发', '关注', '网友', '评论', '转发', '点赞'
+    }
+
     def __init__(self, project_root: str = None):
         """
         初始化数据服务
@@ -26,6 +44,16 @@ class DataService:
         """
         self.parser = ParserService(project_root)
         self.cache = get_cache()
+
+    def _make_json_serializable(self, obj):
+        """将对象中的 re.Pattern 转换为字符串，使其可 JSON 序列化"""
+        if isinstance(obj, re.Pattern):
+            return obj.pattern
+        elif isinstance(obj, dict):
+            return {k: self._make_json_serializable(v) for k, v in obj.items()}
+        elif isinstance(obj, list):
+            return [self._make_json_serializable(item) for item in obj]
+        return obj
 
     def get_latest_news(
         self,
@@ -134,7 +162,7 @@ class DataService:
         # 尝试从缓存获取
         date_str = target_date.strftime("%Y-%m-%d")
         cache_key = f"news_by_date:{date_str}:{','.join(platforms or [])}:{limit}:{include_url}"
-        cached = self.cache.get(cache_key, ttl=1800)  # 30分钟缓存
+        cached = self.cache.get(cache_key, ttl=900)  # 15分钟缓存
         if cached:
             return cached
 
@@ -180,6 +208,42 @@ class DataService:
         self.cache.set(cache_key, result)
 
         return result
+
+    def get_news_by_date_range(
+        self,
+        start_date: datetime,
+        end_date: datetime,
+        platforms: Optional[List[str]] = None,
+        limit: int = 50,
+        include_url: bool = False,
+    ) -> Tuple[List[Dict], List[str]]:
+        """合并闭区间内的每日榜单，返回全区间排名靠前的新闻和缺少数据的日期。"""
+        daily_results = []
+        missing_dates = []
+        current_date = start_date
+        while current_date <= end_date:
+            try:
+                # 每日榜单已按排名排序。即使首日已满，仍需读取后续日期的前 limit 条。
+                day_news = self.get_news_by_date(
+                    target_date=current_date,
+                    platforms=platforms,
+                    limit=limit,
+                    include_url=include_url,
+                )
+                daily_results.append(day_news)
+            except DataNotFoundError:
+                missing_dates.append(current_date.strftime("%Y-%m-%d"))
+            current_date += timedelta(days=1)
+
+        if not daily_results:
+            raise DataNotFoundError(
+                f"未找到 {start_date:%Y-%m-%d} 至 {end_date:%Y-%m-%d} 的 news 数据",
+                suggestion="请先运行爬虫或检查日期范围是否正确",
+            )
+
+        # 按日期顺序归并，同排名时保留较早的日期及单日内的原始顺序。
+        ranked = merge(*daily_results, key=lambda item: item["rank"])
+        return list(islice(ranked, limit)), missing_dates
 
     def search_news_by_keyword(
         self,
@@ -282,30 +346,62 @@ class DataService:
             }
         }
 
+    def _extract_words_from_title(self, title: str, min_length: int = 2) -> List[str]:
+        """
+        从标题中提取有意义的词语（用于 auto_extract 模式）
+
+        Args:
+            title: 新闻标题
+            min_length: 最小词长
+
+        Returns:
+            关键词列表
+        """
+        # 移除URL和特殊字符
+        title = re.sub(r'http[s]?://\S+', '', title)
+        title = re.sub(r'\[.*?\]', '', title)  # 移除方括号内容
+        title = re.sub(r'[【】《》「」『』""''・·•]', '', title)  # 移除中文标点
+
+        # 使用正则表达式分词（中文和英文）
+        # 匹配连续的中文字符或英文单词
+        words = re.findall(r'[\u4e00-\u9fff]{2,}|[a-zA-Z]{2,}[a-zA-Z0-9]*', title)
+
+        # 过滤停用词和短词
+        keywords = [
+            word for word in words
+            if word and len(word) >= min_length and word.lower() not in self.STOPWORDS
+            and word not in self.STOPWORDS
+        ]
+
+        return keywords
+
     def get_trending_topics(
         self,
         top_n: int = 10,
-        mode: str = "current"
+        mode: str = "current",
+        extract_mode: str = "keywords"
     ) -> Dict:
         """
-        获取个人关注词的新闻出现频率统计
-
-        注意:本工具基于 config/frequency_words.txt 中的个人关注词列表进行统计,
-        而不是自动从新闻中提取热点话题。用户可以自定义这个关注词列表。
+        获取热点话题统计
 
         Args:
-            top_n: 返回TOP N关注词
-            mode: 模式 - daily(当日累计), current(最新一批)
+            top_n: 返回TOP N话题
+            mode: 时间模式
+                - "daily": 当日累计数据统计
+                - "current": 最新一批数据统计（默认）
+            extract_mode: 提取模式
+                - "keywords": 统计预设关注词（基于 config/frequency_words.txt）
+                - "auto_extract": 自动从新闻标题提取高频词
 
         Returns:
-            关注词频率统计字典
+            话题频率统计字典
 
         Raises:
             DataNotFoundError: 数据不存在
         """
         # 尝试从缓存获取
-        cache_key = f"trending_topics:{top_n}:{mode}"
-        cached = self.cache.get(cache_key, ttl=1800)  # 30分钟缓存
+        cache_key = f"trending_topics:{top_n}:{mode}:{extract_mode}"
+        cached = self.cache.get(cache_key, ttl=900)  # 15分钟缓存
         if cached:
             return cached
 
@@ -318,57 +414,53 @@ class DataService:
                 suggestion="请确保爬虫已经运行并生成了数据"
             )
 
-        # 加载关键词配置
-        word_groups = self.parser.parse_frequency_words()
-
-        # 根据mode选择要处理的标题数据
-        titles_to_process = {}
-
+        # 根据 mode 选择要处理的标题数据
         if mode == "daily":
-            # daily模式:处理当天所有累计数据
             titles_to_process = all_titles
-
         elif mode == "current":
-            # current模式:只处理最新一批数据(最新时间戳的文件)
-            if timestamps:
-                # 找出最新的时间戳
-                latest_timestamp = max(timestamps.values())
-
-                # 重新读取,只获取最新时间的数据
-                # 这里我们通过timestamps字典反查找最新文件对应的平台
-                latest_titles, _, _ = self.parser.read_all_titles_for_date()
-
-                # 由于read_all_titles_for_date返回所有文件的合并数据,
-                # 我们需要通过timestamps来过滤出最新批次
-                # 简化实现:使用当前所有数据作为最新批次
-                # (更精确的实现需要解析服务支持按时间过滤)
-                titles_to_process = latest_titles
-            else:
-                titles_to_process = all_titles
-
+            titles_to_process = all_titles  # 简化实现
         else:
-            raise ValueError(
-                f"不支持的模式: {mode}。支持的模式: daily, current"
-            )
+            raise ValueError(f"不支持的模式: {mode}。支持的模式: daily, current")
 
         # 统计词频
         word_frequency = Counter()
         keyword_to_news = {}
 
+        # 预加载关键词数据（避免在循环内重复调用）
+        if extract_mode == "keywords":
+            from trendradar.core.frequency import _word_matches
+            word_groups = self.parser.parse_frequency_words()
+
         # 遍历要处理的标题
         for platform_id, titles in titles_to_process.items():
             for title in titles.keys():
-                # 对每个关键词组进行匹配
-                for group in word_groups:
-                    all_words = group.get("required", []) + group.get("normal", [])
+                if extract_mode == "keywords":
+                    # 基于预设关键词统计（支持正则匹配）
+                    title_lower = title.lower()
 
-                    for word in all_words:
-                        if word and word in title:
-                            word_frequency[word] += 1
+                    for group in word_groups:
+                        all_words = group.get("required", []) + group.get("normal", [])
+                        # 检查是否匹配词组中的任意一个词
+                        matched = any(_word_matches(word_config, title_lower) for word_config in all_words)
 
-                            if word not in keyword_to_news:
-                                keyword_to_news[word] = []
-                            keyword_to_news[word].append(title)
+                        if matched:
+                            # 使用组的 display_name（组别名或行别名拼接）
+                            display_key = group.get("display_name") or group.get("group_key", "")
+
+                            word_frequency[display_key] += 1
+                            if display_key not in keyword_to_news:
+                                keyword_to_news[display_key] = []
+                            keyword_to_news[display_key].append(title)
+                            break  # 每个标题只计入第一个匹配的词组
+
+                elif extract_mode == "auto_extract":
+                    # 自动提取关键词
+                    extracted_words = self._extract_words_from_title(title)
+                    for word in extracted_words:
+                        word_frequency[word] += 1
+                        if word not in keyword_to_news:
+                            keyword_to_news[word] = []
+                        keyword_to_news[word].append(title)
 
         # 获取TOP N关键词
         top_keywords = word_frequency.most_common(top_n)
@@ -382,8 +474,8 @@ class DataService:
                 "keyword": keyword,
                 "frequency": frequency,
                 "matched_news": len(set(matched_news)),  # 去重后的新闻数量
-                "trend": "stable",  # TODO: 需要历史数据来计算趋势
-                "weight_score": 0.0  # TODO: 需要实现权重计算
+                "trend": "stable",
+                "weight_score": 0.0
             })
 
         # 构建结果
@@ -391,8 +483,9 @@ class DataService:
             "topics": topics,
             "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "mode": mode,
+            "extract_mode": extract_mode,
             "total_keywords": len(word_frequency),
-            "description": self._get_mode_description(mode)
+            "description": self._get_mode_description(mode, extract_mode)
         }
 
         # 缓存结果
@@ -400,20 +493,26 @@ class DataService:
 
         return result
 
-    def _get_mode_description(self, mode: str) -> str:
+    def _get_mode_description(self, mode: str, extract_mode: str = "keywords") -> str:
         """获取模式描述"""
-        descriptions = {
+        mode_desc = {
             "daily": "当日累计统计",
             "current": "最新一批统计"
-        }
-        return descriptions.get(mode, "未知模式")
+        }.get(mode, "未知时间模式")
+
+        extract_desc = {
+            "keywords": "基于预设关注词",
+            "auto_extract": "自动提取高频词"
+        }.get(extract_mode, "未知提取模式")
+
+        return f"{mode_desc} - {extract_desc}"
 
     def get_current_config(self, section: str = "all") -> Dict:
         """
         获取当前系统配置
 
         Args:
-            section: 配置节 - all/crawler/push/keywords/weights
+            section: 配置节 - all/crawler/push/keywords/weights/web_search
 
         Returns:
             配置字典
@@ -421,42 +520,56 @@ class DataService:
         Raises:
             FileParseError: 配置文件解析错误
         """
-        # 尝试从缓存获取
-        cache_key = f"config:{section}"
-        cached = self.cache.get(cache_key, ttl=3600)  # 1小时缓存
-        if cached:
-            return cached
-
         # 解析配置文件
-        config_data = self.parser.parse_yaml_config()
+        config_data = self.parser.parse_yaml_config() or {}
         word_groups = self.parser.parse_frequency_words()
 
+        # 将 word_groups 中的正则表达式对象转换为字符串，使其可 JSON 序列化
+        word_groups = self._make_json_serializable(word_groups)
+
         # 根据section返回对应配置
+        advanced = config_data.get("advanced", {}) or {}
+        advanced_crawler = advanced.get("crawler", {}) or {}
+        platforms_config = config_data.get("platforms", {}) or {}
+
         if section == "all" or section == "crawler":
             crawler_config = {
-                "enable_crawler": config_data.get("crawler", {}).get("enable_crawler", True),
-                "use_proxy": config_data.get("crawler", {}).get("use_proxy", False),
-                "request_interval": config_data.get("crawler", {}).get("request_interval", 1),
+                "enable_crawler": platforms_config.get("enabled", True),
+                "use_proxy": advanced_crawler.get("use_proxy", False),
+                "request_interval": advanced_crawler.get("request_interval", 1),
                 "retry_times": 3,
-                "platforms": [p["id"] for p in config_data.get("platforms", [])]
+                "platforms": [p["id"] for p in platforms_config.get("sources", []) if p.get("enabled", True)]
             }
 
         if section == "all" or section == "push":
+            notification = config_data.get("notification", {}) or {}
+            batch_size = advanced.get("batch_size", {}) or {}
             push_config = {
-                "enable_notification": config_data.get("notification", {}).get("enable_notification", True),
+                "enable_notification": notification.get("enabled", True),
                 "enabled_channels": [],
-                "message_batch_size": config_data.get("notification", {}).get("message_batch_size", 20),
-                "push_window": config_data.get("notification", {}).get("push_window", {})
+                "message_batch_size": batch_size.get("default", 4000),
+                "push_window": {}  # 已迁移至调度系统（schedule + timeline.yaml）
             }
 
-            # 检测已配置的通知渠道
-            webhooks = config_data.get("notification", {}).get("webhooks", {})
-            if webhooks.get("feishu_url"):
-                push_config["enabled_channels"].append("feishu")
-            if webhooks.get("dingtalk_url"):
-                push_config["enabled_channels"].append("dingtalk")
-            if webhooks.get("wework_url"):
-                push_config["enabled_channels"].append("wework")
+            # 检测已配置的通知渠道（合并 config.yaml + .env）
+            from trendradar.core.loader import _load_webhook_config
+
+            webhook_config = _load_webhook_config(config_data)
+
+            channel_checks = {
+                "feishu": [webhook_config.get("FEISHU_WEBHOOK_URL")],
+                "dingtalk": [webhook_config.get("DINGTALK_WEBHOOK_URL")],
+                "wework": [webhook_config.get("WEWORK_WEBHOOK_URL")],
+                "telegram": [webhook_config.get("TELEGRAM_BOT_TOKEN"), webhook_config.get("TELEGRAM_CHAT_ID")],
+                "email": [webhook_config.get("EMAIL_FROM"), webhook_config.get("EMAIL_PASSWORD"), webhook_config.get("EMAIL_TO")],
+                "ntfy": [webhook_config.get("NTFY_SERVER_URL"), webhook_config.get("NTFY_TOPIC")],
+                "bark": [webhook_config.get("BARK_URL")],
+                "slack": [webhook_config.get("SLACK_WEBHOOK_URL")],
+                "generic_webhook": [webhook_config.get("GENERIC_WEBHOOK_URL")],
+            }
+            for ch_id, required_values in channel_checks.items():
+                if all(required_values):
+                    push_config["enabled_channels"].append(ch_id)
 
         if section == "all" or section == "keywords":
             keywords_config = {
@@ -465,10 +578,36 @@ class DataService:
             }
 
         if section == "all" or section == "weights":
+            weight = advanced.get("weight", {}) or {}
             weights_config = {
-                "rank_weight": config_data.get("weight", {}).get("rank_weight", 0.6),
-                "frequency_weight": config_data.get("weight", {}).get("frequency_weight", 0.3),
-                "hotness_weight": config_data.get("weight", {}).get("hotness_weight", 0.1)
+                "rank_weight": weight.get("rank", 0.6),
+                "frequency_weight": weight.get("frequency", 0.3),
+                "hotness_weight": weight.get("hotness", 0.1)
+            }
+
+        if section == "all" or section == "web_search":
+            from trendradar.core.loader import _load_ai_config, _load_web_search_config
+
+            ai_cfg = _load_ai_config(config_data)
+            ws_cfg = _load_web_search_config(config_data, ai_config=ai_cfg)
+            provider_name = ws_cfg.get("PROVIDER", "deepseek")
+            provider_cfg = (ws_cfg.get("PROVIDERS") or {}).get(provider_name, {})
+            api_key_configured = bool(str(provider_cfg.get("api_key", "") or "").strip())
+            queries_file = ws_cfg.get("QUERIES_FILE") or None
+            search_topics = self.parser.parse_search_queries(queries_file)
+
+            web_search_config = {
+                "enabled": bool(ws_cfg.get("ENABLED", False)),
+                "provider": provider_name,
+                "query_mode": ws_cfg.get("QUERY_MODE", "direct"),
+                "fetch_count": ws_cfg.get("FETCH_COUNT", 20),
+                "max_items_per_topic": ws_cfg.get("MAX_ITEMS_PER_TOPIC", 8),
+                "freshness_days": ws_cfg.get("FRESHNESS_DAYS", 7),
+                "dedup_days": ws_cfg.get("DEDUP_DAYS", 7),
+                "min_score": ws_cfg.get("MIN_SCORE", 0.5),
+                "min_authority": ws_cfg.get("MIN_AUTHORITY", -1),
+                "topics_count": len(search_topics),
+                "api_key_configured": api_key_configured,
             }
 
         # 组装结果
@@ -477,7 +616,8 @@ class DataService:
                 "crawler": crawler_config,
                 "push": push_config,
                 "keywords": keywords_config,
-                "weights": weights_config
+                "weights": weights_config,
+                "web_search": web_search_config,
             }
         elif section == "crawler":
             result = crawler_config
@@ -487,17 +627,19 @@ class DataService:
             result = keywords_config
         elif section == "weights":
             result = weights_config
+        elif section == "web_search":
+            result = web_search_config
         else:
             result = {}
 
-        # 缓存结果
-        self.cache.set(cache_key, result)
-
         return result
 
-    def get_available_date_range(self) -> Tuple[Optional[datetime], Optional[datetime]]:
+    def get_available_date_range(self, db_type: str = "news") -> Tuple[Optional[datetime], Optional[datetime]]:
         """
         扫描 output 目录，返回实际可用的日期范围
+
+        Args:
+            db_type: 数据库类型 ("news"、"rss" 或 "search")
 
         Returns:
             (最早日期, 最新日期) 元组，如果没有数据则返回 (None, None)
@@ -507,33 +649,7 @@ class DataService:
             >>> earliest, latest = service.get_available_date_range()
             >>> print(f"可用日期范围：{earliest} 至 {latest}")
         """
-        output_dir = self.parser.project_root / "output"
-
-        if not output_dir.exists():
-            return (None, None)
-
-        available_dates = []
-
-        # 遍历日期文件夹
-        for date_folder in output_dir.iterdir():
-            if date_folder.is_dir() and not date_folder.name.startswith('.'):
-                # 解析日期（格式: YYYY年MM月DD日）
-                try:
-                    date_match = re.match(r'(\d{4})年(\d{2})月(\d{2})日', date_folder.name)
-                    if date_match:
-                        folder_date = datetime(
-                            int(date_match.group(1)),
-                            int(date_match.group(2)),
-                            int(date_match.group(3))
-                        )
-                        available_dates.append(folder_date)
-                except Exception:
-                    pass
-
-        if not available_dates:
-            return (None, None)
-
-        return (min(available_dates), max(available_dates))
+        return self.parser.get_available_date_range(db_type)
 
     def get_system_status(self) -> Dict:
         """
@@ -546,38 +662,15 @@ class DataService:
         output_dir = self.parser.project_root / "output"
 
         total_storage = 0
-        oldest_record = None
-        latest_record = None
-        total_news = 0
 
+        # 使用 parser 的方法获取日期范围
+        oldest_record, latest_record = self.get_available_date_range(db_type="news")
+
+        # 计算 output 目录总存储大小
         if output_dir.exists():
-            # 遍历日期文件夹
-            for date_folder in output_dir.iterdir():
-                if date_folder.is_dir():
-                    # 解析日期
-                    try:
-                        date_str = date_folder.name
-                        # 格式: YYYY年MM月DD日
-                        date_match = re.match(r'(\d{4})年(\d{2})月(\d{2})日', date_str)
-                        if date_match:
-                            folder_date = datetime(
-                                int(date_match.group(1)),
-                                int(date_match.group(2)),
-                                int(date_match.group(3))
-                            )
-
-                            if oldest_record is None or folder_date < oldest_record:
-                                oldest_record = folder_date
-                            if latest_record is None or folder_date > latest_record:
-                                latest_record = folder_date
-
-                    except:
-                        pass
-
-                    # 计算存储大小
-                    for item in date_folder.rglob("*"):
-                        if item.is_file():
-                            total_storage += item.stat().st_size
+            for item in output_dir.rglob("*"):
+                if item.is_file():
+                    total_storage += item.stat().st_size
 
         # 读取版本信息
         version_file = self.parser.project_root / "version"
@@ -586,7 +679,7 @@ class DataService:
             try:
                 with open(version_file, "r") as f:
                     version = f.read().strip()
-            except:
+            except (OSError, ValueError):
                 pass
 
         return {
@@ -602,3 +695,497 @@ class DataService:
             "cache": self.cache.get_stats(),
             "health": "healthy"
         }
+
+    # ========================================
+    # RSS 数据查询方法
+    # ========================================
+
+    def get_latest_rss(
+        self,
+        feeds: Optional[List[str]] = None,
+        days: int = 1,
+        limit: int = 50,
+        include_summary: bool = False
+    ) -> List[Dict]:
+        """
+        获取最新的 RSS 数据（支持多日查询）
+
+        Args:
+            feeds: RSS 源 ID 列表，None 表示所有源
+            days: 获取最近 N 天的数据，默认 1（仅今天），最大 30 天
+            limit: 返回条数限制
+            include_summary: 是否包含摘要，默认 False（节省 token）
+
+        Returns:
+            RSS 条目列表（按 URL 去重）
+
+        Raises:
+            DataNotFoundError: 数据不存在
+        """
+        days = min(max(days, 1), 30)  # 限制 1-30 天
+        cache_key = f"latest_rss:{','.join(feeds or [])}:{days}:{limit}:{include_summary}"
+        cached = self.cache.get(cache_key, ttl=900)
+        if cached:
+            return cached
+
+        rss_list = []
+        seen_urls = set()  # 跨日期 URL 去重
+        today = datetime.now()
+
+        for i in range(days):
+            target_date = today - timedelta(days=i)
+
+            try:
+                all_items, id_to_name, timestamps = self.parser.read_all_titles_for_date(
+                    date=target_date,
+                    platform_ids=feeds,
+                    db_type="rss"
+                )
+
+                # 获取抓取时间
+                if timestamps:
+                    latest_timestamp = max(timestamps.values())
+                    fetch_time = datetime.fromtimestamp(latest_timestamp)
+                else:
+                    fetch_time = target_date
+
+                # 转换为列表
+                for feed_id, items in all_items.items():
+                    feed_name = id_to_name.get(feed_id, feed_id)
+
+                    for title, info in items.items():
+                        # 跨日期 URL 去重
+                        url = info.get("url", "")
+                        if url and url in seen_urls:
+                            continue
+                        if url:
+                            seen_urls.add(url)
+
+                        rss_item = {
+                            "title": title,
+                            "feed_id": feed_id,
+                            "feed_name": feed_name,
+                            "url": url,
+                            "published_at": info.get("published_at", ""),
+                            "author": info.get("author", ""),
+                            "date": target_date.strftime("%Y-%m-%d"),
+                            "fetch_time": fetch_time.strftime("%Y-%m-%d %H:%M:%S") if isinstance(fetch_time, datetime) else target_date.strftime("%Y-%m-%d")
+                        }
+
+                        if include_summary:
+                            rss_item["summary"] = info.get("summary", "")
+
+                        rss_list.append(rss_item)
+
+            except DataNotFoundError:
+                continue
+
+        # 按发布时间排序（最新的在前）
+        rss_list.sort(key=lambda x: x.get("published_at", ""), reverse=True)
+
+        # 限制返回数量
+        result = rss_list[:limit]
+
+        # 缓存结果
+        self.cache.set(cache_key, result)
+
+        return result
+
+    def search_rss(
+        self,
+        keyword: str,
+        feeds: Optional[List[str]] = None,
+        days: int = 7,
+        limit: int = 50,
+        include_summary: bool = False
+    ) -> List[Dict]:
+        """
+        搜索 RSS 数据（跨日期自动去重）
+
+        Args:
+            keyword: 搜索关键词
+            feeds: RSS 源 ID 列表，None 表示所有源
+            days: 搜索最近 N 天的数据
+            limit: 返回条数限制
+            include_summary: 是否包含摘要
+
+        Returns:
+            匹配的 RSS 条目列表（按 URL 去重）
+        """
+        cache_key = f"search_rss:{keyword}:{','.join(feeds or [])}:{days}:{limit}:{include_summary}"
+        cached = self.cache.get(cache_key, ttl=900)
+        if cached:
+            return cached
+
+        results = []
+        seen_urls = set()  # 用于 URL 去重
+        today = datetime.now()
+
+        for i in range(days):
+            target_date = today - timedelta(days=i)
+
+            try:
+                all_items, id_to_name, _ = self.parser.read_all_titles_for_date(
+                    date=target_date,
+                    platform_ids=feeds,
+                    db_type="rss"
+                )
+
+                for feed_id, items in all_items.items():
+                    feed_name = id_to_name.get(feed_id, feed_id)
+
+                    for title, info in items.items():
+                        # 跨日期去重：如果 URL 已出现过则跳过
+                        url = info.get("url", "")
+                        if url and url in seen_urls:
+                            continue
+                        if url:
+                            seen_urls.add(url)
+
+                        # 关键词匹配（标题或摘要）
+                        summary = info.get("summary", "")
+                        if keyword.lower() in title.lower() or keyword.lower() in summary.lower():
+                            rss_item = {
+                                "title": title,
+                                "feed_id": feed_id,
+                                "feed_name": feed_name,
+                                "url": url,
+                                "published_at": info.get("published_at", ""),
+                                "author": info.get("author", ""),
+                                "date": target_date.strftime("%Y-%m-%d")
+                            }
+
+                            if include_summary:
+                                rss_item["summary"] = summary
+
+                            results.append(rss_item)
+
+            except DataNotFoundError:
+                continue
+
+        # 按发布时间排序
+        results.sort(key=lambda x: x.get("published_at", ""), reverse=True)
+
+        # 限制返回数量
+        result = results[:limit]
+
+        # 缓存结果
+        self.cache.set(cache_key, result)
+
+        return result
+
+    def get_rss_feeds_status(self) -> Dict:
+        """
+        获取 RSS 源状态
+
+        Returns:
+            RSS 源状态信息
+        """
+        cache_key = "rss_feeds_status"
+        cached = self.cache.get(cache_key, ttl=900)
+        if cached:
+            return cached
+
+        # 获取可用的 RSS 日期
+        available_dates = self.parser.get_available_dates(db_type="rss")
+
+        # 获取今天的 RSS 数据统计
+        today_stats = {}
+        try:
+            all_items, id_to_name, _ = self.parser.read_all_titles_for_date(
+                date=None,
+                platform_ids=None,
+                db_type="rss"
+            )
+
+            for feed_id, items in all_items.items():
+                today_stats[feed_id] = {
+                    "name": id_to_name.get(feed_id, feed_id),
+                    "item_count": len(items)
+                }
+
+        except DataNotFoundError:
+            pass
+
+        result = {
+            "available_dates": available_dates[:10],  # 最近 10 天
+            "total_dates": len(available_dates),
+            "today_feeds": today_stats,
+            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        }
+
+        self.cache.set(cache_key, result)
+
+        return result
+
+    # ========================================
+    # 联网搜索数据查询方法
+    # ========================================
+
+    def get_latest_web_search(
+        self,
+        topics: Optional[List[str]] = None,
+        days: int = 1,
+        limit: int = 50,
+        include_summary: bool = False
+    ) -> List[Dict]:
+        """
+        获取最新的本地联网搜索数据（支持多日查询与跨天去重）
+
+        Args:
+            topics: 搜索主题 ID 或主题名称列表，None 表示所有主题
+            days: 获取最近 N 天的数据，默认 1（仅今天），最大 30 天
+            limit: 返回条数限制
+            include_summary: 是否包含完整长摘要，默认 False（节省 token）
+
+        Returns:
+            联网搜索结果列表（按 URL 跨天去重）
+        """
+        days = min(max(int(days), 1), 30)
+        normalized_topics = [t.strip() for t in topics if t and str(t).strip()] if topics else []
+        topic_filter = {t.lower() for t in normalized_topics}
+
+        cache_key = (
+            f"latest_web_search:{','.join(sorted(topic_filter))}:"
+            f"{days}:{limit}:{include_summary}"
+        )
+        cached = self.cache.get(cache_key, ttl=900)
+        if cached is not None:
+            return cached
+
+        search_list: List[Dict] = []
+        seen_urls = set()
+        today = datetime.now()
+
+        for i in range(days):
+            target_date = today - timedelta(days=i)
+            date_str = target_date.strftime("%Y-%m-%d")
+
+            try:
+                all_items, id_to_name, timestamps = self.parser.read_all_titles_for_date(
+                    date=target_date,
+                    platform_ids=None,
+                    db_type="search"
+                )
+
+                if timestamps:
+                    latest_timestamp = max(timestamps.values())
+                    fetch_time = datetime.fromtimestamp(latest_timestamp).strftime("%Y-%m-%d %H:%M:%S")
+                else:
+                    fetch_time = date_str
+
+                for topic_id, items in all_items.items():
+                    topic_name = id_to_name.get(topic_id, topic_id)
+                    if topic_filter and (
+                        topic_id.lower() not in topic_filter
+                        and topic_name.lower() not in topic_filter
+                    ):
+                        continue
+
+                    for title, info in items.items():
+                        url = info.get("url", "")
+                        if url and url in seen_urls:
+                            continue
+                        if url:
+                            seen_urls.add(url)
+
+                        search_item = {
+                            "title": title,
+                            "topic_id": topic_id,
+                            "topic_name": topic_name,
+                            "url": url,
+                            "site_name": info.get("site_name", ""),
+                            "published_at": info.get("published_at", ""),
+                            "score": float(info.get("score", 0.0) or 0.0),
+                            "authority": int(info.get("authority", -1) if info.get("authority") is not None else -1),
+                            "provider": info.get("provider", ""),
+                            "snippet": info.get("snippet", ""),
+                            "date": date_str,
+                            "fetch_time": fetch_time,
+                        }
+
+                        if include_summary:
+                            search_item["summary"] = info.get("summary", "")
+
+                        search_list.append(search_item)
+
+            except DataNotFoundError:
+                continue
+
+        search_list.sort(
+            key=lambda x: (
+                x.get("date", ""),
+                float(x.get("score", 0.0) or 0.0),
+                x.get("published_at", ""),
+            ),
+            reverse=True,
+        )
+
+        result = search_list[:limit]
+        self.cache.set(cache_key, result)
+        return result
+
+    def search_web_history(
+        self,
+        keyword: str,
+        topics: Optional[List[str]] = None,
+        days: int = 7,
+        limit: int = 50,
+        include_summary: bool = False
+    ) -> List[Dict]:
+        """
+        在最近 N 天的本地联网搜索历史库中检索关键词（匹配标题/短摘要/长摘要，跨天按 URL 去重）
+
+        Args:
+            keyword: 搜索关键词
+            topics: 搜索主题 ID 或主题名称列表，None 表示所有主题
+            days: 搜索最近 N 天的数据，默认 7 天，最大 30 天
+            limit: 返回条数限制
+            include_summary: 是否包含完整长摘要
+
+        Returns:
+            匹配的联网搜索条目列表
+        """
+        days = min(max(int(days), 1), 30)
+        normalized_topics = [t.strip() for t in topics if t and str(t).strip()] if topics else []
+        topic_filter = {t.lower() for t in normalized_topics}
+        keyword_lower = keyword.lower()
+
+        cache_key = (
+            f"search_web_history:{keyword_lower}:{','.join(sorted(topic_filter))}:"
+            f"{days}:{limit}:{include_summary}"
+        )
+        cached = self.cache.get(cache_key, ttl=900)
+        if cached is not None:
+            return cached
+
+        results: List[Dict] = []
+        seen_urls = set()
+        today = datetime.now()
+
+        for i in range(days):
+            target_date = today - timedelta(days=i)
+            date_str = target_date.strftime("%Y-%m-%d")
+
+            try:
+                all_items, id_to_name, timestamps = self.parser.read_all_titles_for_date(
+                    date=target_date,
+                    platform_ids=None,
+                    db_type="search"
+                )
+
+                if timestamps:
+                    latest_timestamp = max(timestamps.values())
+                    fetch_time = datetime.fromtimestamp(latest_timestamp).strftime("%Y-%m-%d %H:%M:%S")
+                else:
+                    fetch_time = date_str
+
+                for topic_id, items in all_items.items():
+                    topic_name = id_to_name.get(topic_id, topic_id)
+                    if topic_filter and (
+                        topic_id.lower() not in topic_filter
+                        and topic_name.lower() not in topic_filter
+                    ):
+                        continue
+
+                    for title, info in items.items():
+                        snippet = info.get("snippet", "")
+                        summary = info.get("summary", "")
+                        if not (
+                            keyword_lower in title.lower()
+                            or keyword_lower in snippet.lower()
+                            or keyword_lower in summary.lower()
+                        ):
+                            continue
+
+                        url = info.get("url", "")
+                        if url and url in seen_urls:
+                            continue
+                        if url:
+                            seen_urls.add(url)
+
+                        search_item = {
+                            "title": title,
+                            "topic_id": topic_id,
+                            "topic_name": topic_name,
+                            "url": url,
+                            "site_name": info.get("site_name", ""),
+                            "published_at": info.get("published_at", ""),
+                            "score": float(info.get("score", 0.0) or 0.0),
+                            "authority": int(info.get("authority", -1) if info.get("authority") is not None else -1),
+                            "provider": info.get("provider", ""),
+                            "snippet": snippet,
+                            "date": date_str,
+                            "fetch_time": fetch_time,
+                        }
+
+                        if include_summary:
+                            search_item["summary"] = summary
+
+                        results.append(search_item)
+
+            except DataNotFoundError:
+                continue
+
+        results.sort(
+            key=lambda x: (
+                float(x.get("score", 0.0) or 0.0),
+                x.get("published_at", ""),
+            ),
+            reverse=True,
+        )
+
+        result = results[:limit]
+        self.cache.set(cache_key, result)
+        return result
+
+    def get_web_search_status(self) -> Dict:
+        """
+        获取联网搜索状态（可用日期、今日主题统计、当前配置的搜索主题列表）
+
+        Returns:
+            联网搜索状态字典
+        """
+        cache_key = "web_search_status"
+        cached = self.cache.get(cache_key, ttl=900)
+        if cached is not None:
+            return cached
+
+        available_dates = self.parser.get_available_dates(db_type="search")
+
+        today_topics = {}
+        try:
+            all_items, id_to_name, _ = self.parser.read_all_titles_for_date(
+                date=None,
+                platform_ids=None,
+                db_type="search"
+            )
+            for topic_id, items in all_items.items():
+                today_topics[topic_id] = {
+                    "name": id_to_name.get(topic_id, topic_id),
+                    "item_count": len(items),
+                }
+        except DataNotFoundError:
+            pass
+
+        queries_file = None
+        try:
+            cfg = self.parser.parse_yaml_config() or {}
+            ws_cfg = cfg.get("web_search", {}) or {}
+            queries_file = ws_cfg.get("queries_file") or None
+        except Exception:
+            pass
+
+        configured_topics = self.parser.parse_search_queries(queries_file)
+
+        result = {
+            "available_dates": available_dates[:10],
+            "total_dates": len(available_dates),
+            "today_topics": today_topics,
+            "configured_topics": configured_topics,
+            "configured_topics_count": len(configured_topics),
+            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+
+        self.cache.set(cache_key, result)
+        return result
